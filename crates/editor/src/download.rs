@@ -142,9 +142,9 @@ impl Editor {
         let differ: Vec<String> = ids
             .iter()
             .filter(|&&id| {
-                let ours = l.ds.find(id).map(|p| l.ds.meta(p).version);
-                let there = (!gone.contains(&id)).then(|| theirs.find(id).map(|p| theirs.meta(p).version)).flatten();
-                ours.is_none() || ours != there
+                let ours = l.ds.find(id).map(|p| l.ds.meta(p));
+                let there = (!gone.contains(&id)).then(|| theirs.find(id).map(|p| theirs.meta(p))).flatten();
+                !ours.zip(there).is_some_and(|(o, t)| if o.is_incomplete() { t.is_live() } else { o.version == t.version })
             })
             .map(|id| id.to_string())
             .collect();
@@ -432,6 +432,29 @@ mod tests {
         let mut fresh = Editor::new();
         fresh.add_layer(crate::Layer::new("new", data(r#"<osm><node id="-1" lat="1" lon="1"/></osm>"#), None));
         assert!(fresh.plan_download("osm.match_server", &json!({})).unwrap().is_err());
+    }
+
+    #[test]
+    fn what_a_file_only_refers_to_has_no_version_to_compare() {
+        let osc = r#"<osmChange version="0.6"><create><node id="-1" lat="1" lon="1"/></create><modify><way id="10" version="2"><nd ref="1"/><nd ref="-1"/><nd ref="2"/><tag k="highway" v="path"/></way></modify></osmChange>"#;
+        let mut e = Editor::new();
+        e.add_layer(crate::Layer::new("osc", mapache_io::osmchange::read_as_edits(osc).unwrap(), None));
+        let wanted = to_match(&e.layer().unwrap().ds);
+        assert_eq!(wanted.iter().map(|i| i.to_string()).collect::<Vec<_>>(), ["n1", "n2", "w10"]);
+        let live = Server::live();
+        let there = |v: u32| data(&format!(r#"<osm><node id="1" version="4" lat="1" lon="0"/><node id="2" version="1" lat="1" lon="2"/><way id="10" version="{v}"><nd ref="1"/><nd ref="2"/></way></osm>"#));
+        let r = e.apply_server_match(&there(3), &[], &wanted, &live);
+        assert_eq!(r["differ"], json!(["w10"]), "the way has a version, and it's another");
+        let r = e.apply_server_match(&there(2), &wanted[1..2], &wanted, &live);
+        assert_eq!(r["differ"], json!(["n2"]), "not there any more");
+        let r = e.apply_server_match(&there(2), &[], &wanted, &live);
+        assert_eq!(r["matched"], json!(true));
+        let l = e.layer().unwrap();
+        assert!(l.upload_blocker(&live).is_none());
+        assert_eq!(l.ds.changes().len(), 2, "still the file's own changes");
+        let r = e.add_downloaded(there(2), "area", false, &live);
+        assert_eq!(r["merged"], json!(true), "a download goes into the same layer");
+        assert_eq!(e.layer().unwrap().ds.changes().len(), 2);
     }
 
     #[test]
